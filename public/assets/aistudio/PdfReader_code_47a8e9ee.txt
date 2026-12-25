@@ -1,0 +1,1471 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  ArrowRight,
+  Plus,
+  X,
+  Languages,
+  Calculator,
+  Sparkles,
+  Paperclip,
+  Mic,
+  StickyNote,
+  Highlighter,
+  Stamp,
+  Trash2,
+  Pin,
+  Undo2,
+  Check,
+  Play,
+  Square,
+  FileText,
+  ZoomIn
+} from 'lucide-react';
+
+// --- أنواع البيانات للملصقات والرسومات ---
+export interface PdfPinItem {
+  id: string;
+  pageNumber: number;
+  xPct: number; // 0..100
+  yPct: number; // 0..100
+  kind: 'stamp' | 'note' | 'voice' | 'file' | 'translation' | 'ai' | 'calc';
+  label: string;
+  content?: string;
+  fileName?: string;
+  fileMime?: string;
+  fileDataUrl?: string; // صورة أو PDF أو صوت Base64
+  createdAt: number;
+}
+
+export interface StrokePath {
+  id: string;
+  color: string;
+  width: number;
+  opacity: number;
+  points: { x: number; y: number }[]; // نسب مئوية 0..100
+}
+
+const STAMPS = [
+  { id: 'imp', emoji: '⭐', label: 'مهم' },
+  { id: 'law', emoji: '📐', label: 'قانون' },
+  { id: 'que', emoji: '❓', label: 'سؤال' },
+  { id: 'rev', emoji: '🔁', label: 'مراجعة' },
+  { id: 'ok', emoji: '✅', label: 'مفهوم' },
+];
+
+const PEN_COLORS = [
+  { id: 'yellow', hex: '#facc15', opacity: 0.38, width: 14 },
+  { id: 'green', hex: '#4ade80', opacity: 0.38, width: 14 },
+  { id: 'pink', hex: '#f472b6', opacity: 0.38, width: 14 },
+  { id: 'blue', hex: '#2563eb', opacity: 0.9, width: 3 },
+];
+
+// --- التخزين المحلي الأوفلاين في IndexedDB ---
+const PDF_DB_NAME = 'smax_pdf_annotations_db';
+const PDF_STORE = 'doc_annotations';
+
+function saveDocAnnotations(
+  docId: string,
+  payload: { pins: PdfPinItem[]; strokes: Record<number, StrokePath[]> }
+) {
+  try {
+    const req = indexedDB.open(PDF_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(PDF_STORE)) {
+        db.createObjectStore(PDF_STORE);
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(PDF_STORE, 'readwrite');
+      tx.objectStore(PDF_STORE).put(payload, docId);
+    };
+  } catch {}
+}
+
+function loadDocAnnotations(
+  docId: string
+): Promise<{ pins: PdfPinItem[]; strokes: Record<number, StrokePath[]> }> {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(PDF_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(PDF_STORE)) {
+          db.createObjectStore(PDF_STORE);
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(PDF_STORE, 'readonly');
+        const getReq = tx.objectStore(PDF_STORE).get(docId);
+        getReq.onsuccess = () => {
+          resolve(getReq.result || { pins: [], strokes: {} });
+        };
+        getReq.onerror = () => resolve({ pins: [], strokes: {} });
+      };
+      req.onerror = () => resolve({ pins: [], strokes: {} });
+    } catch {
+      resolve({ pins: [], strokes: {} });
+    }
+  });
+}
+
+// --- تحميل مكتبة pdf.js بأمان (محلي أو CDN كبديل) ---
+async function getPdfJsLib(): Promise<any> {
+  try {
+    const mod: any = await import('pdfjs-dist');
+    const lib = mod.default || mod;
+    if (lib && lib.GlobalWorkerOptions && !lib.GlobalWorkerOptions.workerSrc) {
+      try {
+        lib.GlobalWorkerOptions.workerSrc = new URL(
+          'pdfjs-dist/build/pdf.worker.min.mjs',
+          import.meta.url
+        ).toString();
+      } catch {
+        lib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${
+          lib.version || '4.4.168'
+        }/pdf.worker.min.mjs`;
+      }
+    }
+    return lib;
+  } catch {
+    const w = window as any;
+    if (w.pdfjsLib) return w.pdfjsLib;
+    await new Promise<void>((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error('PDF.js load failed'));
+      document.head.appendChild(script);
+    });
+    const lib = (window as any).pdfjsLib;
+    lib.GlobalWorkerOptions.workerSrc =
+      'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+    return lib;
+  }
+}
+
+// --- مكون صفحة PDF واحدة عالية الدقة (Crisp High-DPI + Dynamic Re-render) ---
+const PdfHighDpiPage: React.FC<{
+  pdfDoc: any;
+  pageNumber: number;
+  containerWidth: number;
+  zoom: number;
+  pins: PdfPinItem[];
+  strokes: StrokePath[];
+  drawMode: boolean;
+  activePen: (typeof PEN_COLORS)[0];
+  pendingPinDraft: Omit<PdfPinItem, 'id' | 'pageNumber' | 'xPct' | 'yPct' | 'createdAt'> | null;
+  onPlacePin: (pageNumber: number, xPct: number, yPct: number) => void;
+  onSelectPin: (pin: PdfPinItem) => void;
+  onAddStroke: (pageNumber: number, stroke: StrokePath) => void;
+  onPageVisible: (pageNumber: number) => void;
+}> = ({
+  pdfDoc,
+  pageNumber,
+  containerWidth,
+  zoom,
+  pins,
+  strokes,
+  drawMode,
+  activePen,
+  pendingPinDraft,
+  onPlacePin,
+  onSelectPin,
+  onAddStroke,
+  onPageVisible,
+}) => {
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const renderTaskRef = useRef<any>(null);
+  const [aspectRatio, setAspectRatio] = useState<number>(1.414);
+  const [currentStroke, setCurrentStroke] = useState<StrokePath | null>(null);
+
+  // مراقبة ظهور الصفحة لتحديث رقم الصفحة الحالي
+  useEffect(() => {
+    const el = wrapperRef.current;
+    if (!el) return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (entry.isIntersecting && entry.intersectionRatio >= 0.45) {
+            onPageVisible(pageNumber);
+          }
+        });
+      },
+      { threshold: [0.45, 0.75] }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [pageNumber, onPageVisible]);
+
+  // إعادة رسم الصفحة بدقة فائقة تتناسب مع كثافة البكسل ومستوى التكبير الحالي
+  useEffect(() => {
+    let cancelled = false;
+    if (!pdfDoc || !canvasRef.current || containerWidth <= 0) return;
+
+    const timer = setTimeout(async () => {
+      try {
+        const page = await pdfDoc.getPage(pageNumber);
+        if (cancelled) return;
+
+        const baseViewport = page.getViewport({ scale: 1 });
+        setAspectRatio(baseViewport.height / baseViewport.width);
+
+        const fitScale = containerWidth / baseViewport.width;
+        const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 2.2), 3.2);
+        const targetScale = fitScale * zoom * dpr;
+        const renderViewport = page.getViewport({ scale: targetScale });
+
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const ctx = canvas.getContext('2d', { alpha: false });
+        if (!ctx) return;
+
+        if (renderTaskRef.current) {
+          try {
+            renderTaskRef.current.cancel();
+          } catch {}
+        }
+
+        // الرسم على Canvas مؤقت ثم نسخه دفعة واحدة لمنع الوميض
+        const offCanvas = document.createElement('canvas');
+        offCanvas.width = Math.floor(renderViewport.width);
+        offCanvas.height = Math.floor(renderViewport.height);
+        const offCtx = offCanvas.getContext('2d', { alpha: false });
+        if (!offCtx) return;
+
+        offCtx.fillStyle = '#ffffff';
+        offCtx.fillRect(0, 0, offCanvas.width, offCanvas.height);
+
+        const task = page.render({
+          canvasContext: offCtx,
+          viewport: renderViewport,
+        });
+        renderTaskRef.current = task;
+        await task.promise;
+
+        if (cancelled) return;
+        canvas.width = offCanvas.width;
+        canvas.height = offCanvas.height;
+        ctx.drawImage(offCanvas, 0, 0);
+      } catch (err: any) {
+        if (err?.name !== 'RenderingCancelledException') {
+          // تجاهل الإلغاء الطبيعي عند التكبير السريع
+        }
+      }
+    }, 110);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [pdfDoc, pageNumber, containerWidth, zoom]);
+
+  const getRelativePct = (clientX: number, clientY: number) => {
+    const rect = wrapperRef.current?.getBoundingClientRect();
+    if (!rect) return { x: 50, y: 50 };
+    const x = Math.max(2, Math.min(98, ((clientX - rect.left) / rect.width) * 100));
+    const y = Math.max(2, Math.min(98, ((clientY - rect.top) / rect.height) * 100));
+    return { x, y };
+  };
+
+  const handleSurfaceClick = (e: React.MouseEvent) => {
+    if (!pendingPinDraft) return;
+    const { x, y } = getRelativePct(e.clientX, e.clientY);
+    onPlacePin(pageNumber, x, y);
+  };
+
+  // الرسم والتظليل باللمس
+  const handlePointerDown = (e: React.PointerEvent) => {
+    if (!drawMode) return;
+    e.stopPropagation();
+    const pt = getRelativePct(e.clientX, e.clientY);
+    setCurrentStroke({
+      id: `st-${Date.now()}`,
+      color: activePen.hex,
+      width: activePen.width,
+      opacity: activePen.opacity,
+      points: [pt],
+    });
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!drawMode || !currentStroke) return;
+    e.stopPropagation();
+    const pt = getRelativePct(e.clientX, e.clientY);
+    setCurrentStroke((prev) => (prev ? { ...prev, points: [...prev.points, pt] } : null));
+  };
+
+  const handlePointerUp = () => {
+    if (!drawMode || !currentStroke) return;
+    if (currentStroke.points.length > 1) {
+      onAddStroke(pageNumber, currentStroke);
+    }
+    setCurrentStroke(null);
+  };
+
+  const displayWidth = containerWidth * zoom;
+  const displayHeight = displayWidth * aspectRatio;
+
+  const pinBadgeIcon = (pin: PdfPinItem) => {
+    switch (pin.kind) {
+      case 'stamp':
+        return <span className="text-sm leading-none">{pin.content || '⭐'}</span>;
+      case 'file':
+        return <Paperclip className="w-3.5 h-3.5 text-emerald-600" />;
+      case 'voice':
+        return <Mic className="w-3.5 h-3.5 text-sky-600" />;
+      case 'translation':
+        return <Languages className="w-3.5 h-3.5 text-indigo-600" />;
+      case 'ai':
+        return <Sparkles className="w-3.5 h-3.5 text-purple-600" />;
+      case 'calc':
+        return <Calculator className="w-3.5 h-3.5 text-blue-600" />;
+      default:
+        return <StickyNote className="w-3.5 h-3.5 text-amber-600" />;
+    }
+  };
+
+  return (
+    <div
+      ref={wrapperRef}
+      id={`pdf-page-${pageNumber}`}
+      onClick={handleSurfaceClick}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      style={{ width: `${displayWidth}px`, height: `${displayHeight}px` }}
+      className={`relative mx-auto bg-white shadow-md rounded-sm overflow-hidden select-none ${
+        pendingPinDraft ? 'ring-2 ring-blue-500 cursor-crosshair' : ''
+      } ${drawMode ? 'touch-none cursor-crosshair' : ''}`}
+    >
+      <canvas ref={canvasRef} className="w-full h-full block" />
+
+      {/* طبقة التظليل والرسم الحر SVG */}
+      <svg
+        viewBox="0 0 100 100"
+        preserveAspectRatio="none"
+        className="absolute inset-0 w-full h-full pointer-events-none"
+      >
+        {[...strokes, ...(currentStroke ? [currentStroke] : [])].map((st) => (
+          <polyline
+            key={st.id}
+            fill="none"
+            stroke={st.color}
+            strokeWidth={st.width / 4}
+            strokeOpacity={st.opacity}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            points={st.points.map((p) => `${p.x},${p.y}`).join(' ')}
+          />
+        ))}
+      </svg>
+
+      {/* أيقونات الملصقات والملفات المثبتة على الصفحة */}
+      {pins.map((pin) => (
+        <button
+          key={pin.id}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectPin(pin);
+          }}
+          style={{ left: `${pin.xPct}%`, top: `${pin.yPct}%` }}
+          className="absolute -translate-x-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 shadow-md flex items-center justify-center active:scale-110 transition z-20"
+          title={pin.label}
+        >
+          {pinBadgeIcon(pin)}
+        </button>
+      ))}
+    </div>
+  );
+};
+
+// --- الحاسبة العلمية العائمة (تعمل أوفلاين بالكامل) ---
+const FloatingScientificCalculator: React.FC<{
+  onClose: () => void;
+  onPinResult: (expr: string, result: string) => void;
+}> = ({ onClose, onPinResult }) => {
+  const [expr, setExpr] = useState('');
+  const [result, setResult] = useState('0');
+  const [isDeg, setIsDeg] = useState(true);
+
+  const evaluateExpr = (raw: string) => {
+    try {
+      if (!raw.trim()) {
+        setResult('0');
+        return;
+      }
+      let s = raw
+        .replace(/×/g, '*')
+        .replace(/÷/g, '/')
+        .replace(/π/g, `(${Math.PI})`)
+        .replace(/e/g, `(${Math.E})`)
+        .replace(/√\(/g, 'Math.sqrt(')
+        .replace(/log\(/g, 'Math.log10(')
+        .replace(/ln\(/g, 'Math.log(')
+        .replace(/\^/g, '**');
+
+      const factor = isDeg ? `*(Math.PI/180)` : '';
+      s = s
+        .replace(/sin\(([^()]+)\)/g, (_, inner) => `Math.sin((${inner})${factor})`)
+        .replace(/cos\(([^()]+)\)/g, (_, inner) => `Math.cos((${inner})${factor})`)
+        .replace(/tan\(([^()]+)\)/g, (_, inner) => `Math.tan((${inner})${factor})`);
+
+      // eslint-disable-next-line no-new-func
+      const val = Function(`"use strict"; return (${s})`)();
+      if (typeof val === 'number' && Number.isFinite(val)) {
+        const formatted = Number(val.toPrecision(10)).toString();
+        setResult(formatted);
+      } else {
+        setResult('خطأ');
+      }
+    } catch {
+      setResult('خطأ');
+    }
+  };
+
+  const appendToken = (t: string) => {
+    const next = expr + t;
+    setExpr(next);
+    evaluateExpr(next);
+  };
+
+  const clearAll = () => {
+    setExpr('');
+    setResult('0');
+  };
+
+  const backspace = () => {
+    const next = expr.slice(0, -1);
+    setExpr(next);
+    evaluateExpr(next);
+  };
+
+  const buttons = [
+    ['sin(', 'cos(', 'tan(', '√('],
+    ['log(', 'ln(', 'π', '^'],
+    ['(', ')', '÷', '×'],
+    ['7', '8', '9', '-'],
+    ['4', '5', '6', '+'],
+    ['1', '2', '3', '='],
+    ['0', '.', 'DEL', 'C'],
+  ];
+
+  return (
+    <div
+      dir="ltr"
+      className="fixed bottom-20 left-4 right-4 max-w-[320px] mx-auto z-50 rounded-2xl bg-slate-900/95 backdrop-blur-md text-white border border-slate-700 shadow-2xl p-3 space-y-2"
+    >
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setIsDeg((v) => !v)}
+            className="px-2 py-0.5 rounded bg-slate-800 text-[10px] font-bold text-sky-400"
+          >
+            {isDeg ? 'DEG' : 'RAD'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onPinResult(expr || result, result)}
+            className="px-2 py-0.5 rounded bg-blue-600 text-[10px] font-bold flex items-center gap-1"
+          >
+            <Pin className="w-3 h-3" />
+            <span>تثبيت</span>
+          </button>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          className="w-6 h-6 rounded-full bg-slate-800 flex items-center justify-center text-slate-300"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
+
+      {/* شاشة الحاسبة */}
+      <div className="rounded-xl bg-slate-950 px-3 py-2 text-right border border-slate-800">
+        <div className="text-[11px] text-slate-400 truncate h-4">{expr || '0'}</div>
+        <div className="text-lg font-bold text-white truncate">{result}</div>
+      </div>
+
+      {/* أزرار الحاسبة العلمية */}
+      <div className="grid grid-cols-4 gap-1">
+        {buttons.flat().map((btn) => (
+          <button
+            key={btn}
+            type="button"
+            onClick={() => {
+              if (btn === 'C') clearAll();
+              else if (btn === 'DEL') backspace();
+              else if (btn === '=') evaluateExpr(expr);
+              else appendToken(btn);
+            }}
+            className={`h-8 rounded-lg text-xs font-semibold active:scale-95 transition ${
+              btn === '='
+                ? 'bg-blue-600 text-white'
+                : btn === 'C' || btn === 'DEL'
+                ? 'bg-rose-500/20 text-rose-300'
+                : ['sin(', 'cos(', 'tan(', '√(', 'log(', 'ln(', 'π', '^'].includes(btn)
+                ? 'bg-slate-800 text-sky-300'
+                : 'bg-slate-800/70 text-white'
+            }`}
+          >
+            {btn.replace('(', '')}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+};
+
+// --- المكون الرئيسي لقارئ الـ PDF ---
+export const PdfReader: React.FC<any> = (props) => {
+  const fileObj = props.file || props.document || props.item || {};
+  const docId = String(
+    fileObj.id || props.id || fileObj.name || props.title || props.fileName || 'smax_pdf_doc'
+  );
+  const docTitle = String(
+    fileObj.name || fileObj.title || props.title || props.fileName || 'مستند PDF'
+  );
+  const docSource =
+    fileObj.data ||
+    fileObj.arrayBuffer ||
+    fileObj.url ||
+    fileObj.src ||
+    props.pdfData ||
+    props.arrayBuffer ||
+    props.pdfUrl ||
+    props.url ||
+    props.src;
+
+  const [pdfDoc, setPdfDoc] = useState<any>(null);
+  const [numPages, setNumPages] = useState<number>(0);
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const [loading, setLoading] = useState<boolean>(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // التكبير والتصغير عالي الدقة
+  const viewportBoxRef = useRef<HTMLDivElement | null>(null);
+  const [containerWidth, setContainerWidth] = useState<number>(340);
+  const [zoom, setZoom] = useState<number>(1);
+  const [livePinchRatio, setLivePinchRatio] = useState<number>(1);
+  const pinchStartDist = useRef<number | null>(null);
+  const lastTapTime = useRef<number>(0);
+
+  // الملصقات والتظليل المحفوظة في IndexedDB
+  const [pins, setPins] = useState<PdfPinItem[]>([]);
+  const [strokesByPage, setStrokesByPage] = useState<Record<number, StrokePath[]>>({});
+  const [annotationsLoaded, setAnnotationsLoaded] = useState<boolean>(false);
+
+  // القائمة الدائرية المروحيّة (True Radial Arc)
+  const [radialOpen, setRadialOpen] = useState<boolean>(false);
+  const [activeSubPanel, setActiveSubPanel] = useState<
+    null | 'stamps' | 'note_voice' | 'translate' | 'ai' | 'jump_page'
+  >(null);
+  const [calcOpen, setCalcOpen] = useState<boolean>(false);
+  const [drawMode, setDrawMode] = useState<boolean>(false);
+  const [activePen, setActivePen] = useState(PEN_COLORS[0]);
+
+  // وضع تثبيت ملصق باللمس على الصفحة
+  const [pendingPinDraft, setPendingPinDraft] = useState<Omit<
+    PdfPinItem,
+    'id' | 'pageNumber' | 'xPct' | 'yPct' | 'createdAt'
+  > | null>(null);
+  const [openedPin, setOpenedPin] = useState<PdfPinItem | null>(null);
+
+  // حقول الملاحظة والصوت والترجمة والانتقال لصفحة
+  const [noteText, setNoteText] = useState('');
+  const [isRecording, setIsRecording] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const [translatedText, setTranslatedText] = useState('');
+  const [translating, setTranslating] = useState(false);
+  const [aiResponseText, setAiResponseText] = useState('');
+  const [aiPromptInput, setAiPromptInput] = useState('');
+  const [aiLoading, setAiLoading] = useState(false);
+  const [jumpInput, setJumpInput] = useState('');
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // قياس عرض حاوية القارئ لملاءمة الشاشة (Fit-to-Width)
+  useEffect(() => {
+    const updateWidth = () => {
+      if (viewportBoxRef.current) {
+        const w = viewportBoxRef.current.clientWidth - 16;
+        if (w > 100) setContainerWidth(w);
+      }
+    };
+    updateWidth();
+    window.addEventListener('resize', updateWidth);
+    return () => window.removeEventListener('resize', updateWidth);
+  }, []);
+
+  // تحميل ملف الـ PDF
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    setLoadError(null);
+
+    (async () => {
+      try {
+        if (!docSource) {
+          setLoadError('لا يوجد ملف PDF محدد');
+          setLoading(false);
+          return;
+        }
+        const pdfjsLib = await getPdfJsLib();
+        let loadingTask: any;
+
+        if (docSource instanceof ArrayBuffer) {
+          loadingTask = pdfjsLib.getDocument({ data: docSource.slice(0) });
+        } else if (docSource instanceof Uint8Array) {
+          loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(docSource) });
+        } else if (docSource instanceof Blob) {
+          const buf = await docSource.arrayBuffer();
+          loadingTask = pdfjsLib.getDocument({ data: buf });
+        } else if (typeof docSource === 'string') {
+          loadingTask = pdfjsLib.getDocument(docSource);
+        } else {
+          loadingTask = pdfjsLib.getDocument(docSource);
+        }
+
+        const loadedPdf = await loadingTask.promise;
+        if (!active) return;
+        setPdfDoc(loadedPdf);
+        setNumPages(loadedPdf.numPages || 1);
+        setCurrentPage(1);
+        setLoading(false);
+      } catch (err) {
+        if (!active) return;
+        setLoadError('تعذّر فتح ملف الـ PDF');
+        setLoading(false);
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [docSource]);
+
+  // تحميل الملصقات والتظليل من IndexedDB
+  useEffect(() => {
+    loadDocAnnotations(docId).then((saved) => {
+      setPins(saved.pins || []);
+      setStrokesByPage(saved.strokes || {});
+      setAnnotationsLoaded(true);
+    });
+  }, [docId]);
+
+  // حفظ تلقائي في IndexedDB عند أي تغيير
+  useEffect(() => {
+    if (!annotationsLoaded) return;
+    saveDocAnnotations(docId, { pins, strokes: strokesByPage });
+  }, [docId, pins, strokesByPage, annotationsLoaded]);
+
+  // Pinch-to-Zoom باللمس + النقر المزدوج للتكبير
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length === 2) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      pinchStartDist.current = Math.hypot(dx, dy);
+    } else if (e.touches.length === 1 && !drawMode && !pendingPinDraft) {
+      const now = Date.now();
+      if (now - lastTapTime.current < 280) {
+        setZoom((prev) => (prev > 1.2 ? 1 : 2.1));
+      }
+      lastTapTime.current = now;
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (e.touches.length === 2 && pinchStartDist.current) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.hypot(dx, dy);
+      const ratio = Math.max(0.5, Math.min(2.5, dist / pinchStartDist.current));
+      setLivePinchRatio(ratio);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    if (pinchStartDist.current !== null) {
+      setZoom((prev) => Math.max(1, Math.min(3.5, Number((prev * livePinchRatio).toFixed(2)))));
+      setLivePinchRatio(1);
+      pinchStartDist.current = null;
+    }
+  };
+
+  // تثبيت ملصق في الإحداثيات التي لمسها الطالب
+  const handlePlacePin = (pageNumber: number, xPct: number, yPct: number) => {
+    if (!pendingPinDraft) return;
+    const newPin: PdfPinItem = {
+      ...pendingPinDraft,
+      id: `pin-${Date.now()}`,
+      pageNumber,
+      xPct,
+      yPct,
+      createdAt: Date.now(),
+    };
+    setPins((prev) => [...prev, newPin]);
+    setPendingPinDraft(null);
+  };
+
+  const handleDeletePin = (id: string) => {
+    setPins((prev) => prev.filter((p) => p.id !== id));
+    setOpenedPin(null);
+  };
+
+  const handleAddStroke = (pageNumber: number, stroke: StrokePath) => {
+    setStrokesByPage((prev) => ({
+      ...prev,
+      [pageNumber]: [...(prev[pageNumber] || []), stroke],
+    }));
+  };
+
+  const handleUndoStroke = () => {
+    setStrokesByPage((prev) => {
+      const list = prev[currentPage] || [];
+      if (!list.length) return prev;
+      return { ...prev, [currentPage]: list.slice(0, -1) };
+    });
+  };
+
+  // إرفاق ملف PDF أو صورة كملصق
+  const handleAttachFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      setPendingPinDraft({
+        kind: 'file',
+        label: file.name,
+        fileName: file.name,
+        fileMime: file.type,
+        fileDataUrl: reader.result as string,
+      });
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  // تسجيل ملصق صوتي
+  const toggleVoiceRecording = async () => {
+    if (isRecording && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+        const reader = new FileReader();
+        reader.onload = () => {
+          setPendingPinDraft({
+            kind: 'voice',
+            label: 'ملصق صوتي',
+            fileDataUrl: reader.result as string,
+          });
+          setActiveSubPanel(null);
+        };
+        reader.readAsDataURL(blob);
+        stream.getTracks().forEach((t) => t.stop());
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+    } catch {
+      setIsRecording(false);
+    }
+  };
+
+  // ترجمة الصفحة الحالية
+  const handleTranslateCurrentPage = async () => {
+    if (!pdfDoc) return;
+    setTranslating(true);
+    setTranslatedText('');
+    try {
+      const page = await pdfDoc.getPage(currentPage);
+      const textContent = await page.getTextContent();
+      const rawText = textContent.items
+        .map((it: any) => it.str)
+        .join(' ')
+        .trim()
+        .slice(0, 1800);
+
+      if (!rawText) {
+        setTranslatedText('هذه الصفحة مصورة؛ استخدم أداة "اسأل AI" لترجمة محتوى الصورة.');
+        setTranslating(false);
+        return;
+      }
+
+      const url = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=ar&dt=t&q=${encodeURIComponent(
+        rawText
+      )}`;
+      const res = await fetch(url);
+      const data = await res.json();
+      const translated = Array.isArray(data?.[0])
+        ? data[0].map((seg: any) => seg[0]).join('')
+        : 'تعذرت الترجمة';
+      setTranslatedText(translated);
+    } catch {
+      setTranslatedText('تتطلب الترجمة الفورية اتصالاً بالإنترنت.');
+    }
+    setTranslating(false);
+  };
+
+  // سؤال AI عن الصفحة الحالية
+  const handleAskAiPage = async () => {
+    if (props.onAskAi) {
+      props.onAskAi({ pageNumber: currentPage, docTitle, prompt: aiPromptInput });
+      setActiveSubPanel(null);
+      return;
+    }
+    setAiLoading(true);
+    try {
+      const pageCanvas = document
+        .getElementById(`pdf-page-${currentPage}`)
+        ?.querySelector('canvas') as HTMLCanvasElement | null;
+      const base64Img = pageCanvas
+        ? pageCanvas.toDataURL('image/jpeg', 0.75).split(',')[1]
+        : null;
+
+      const mod: any = await import('@google/genai');
+      const apiKey =
+        (import.meta as any).env?.VITE_GEMINI_API_KEY ||
+        (window as any).GEMINI_API_KEY ||
+        (process as any)?.env?.API_KEY ||
+        '';
+      const ai = new mod.GoogleGenAI({ apiKey });
+      const parts: any[] = [
+        {
+          text:
+            aiPromptInput.trim() ||
+            'اشرح وحل محتوى هذه الصفحة الدراسية باللغة العربية بشكل واضح ومنظم.',
+        },
+      ];
+      if (base64Img) {
+        parts.push({ inlineData: { mimeType: 'image/jpeg', data: base64Img } });
+      }
+      const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: parts,
+      });
+      setAiResponseText(response.text || 'لم يتم استلام رد.');
+    } catch {
+      setAiResponseText('تعذر الاتصال بالمساعد الذكي حالياً.');
+    }
+    setAiLoading(false);
+  };
+
+  const jumpToPage = (target: number) => {
+    const clamped = Math.max(1, Math.min(numPages || 1, target));
+    const el = document.getElementById(`pdf-page-${clamped}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setCurrentPage(clamped);
+    }
+  };
+
+  const handleCloseReader = () => {
+    if (props.onBack) props.onBack();
+    else if (props.onClose) props.onClose();
+  };
+
+  const handlePageVisible = useCallback((p: number) => {
+    setCurrentPage(p);
+  }, []);
+
+  // --- الأدوات السبعة مرتبة على قوس دائري مروحي حقيقي (Dual Concentric Radial Arc) ---
+  // تنطلق من زر (+) في الزاوية السفلية اليسرى بزاوية 0° إلى 90° داخل منطقة الإبهام
+  const radialItems = [
+    // القوس الداخلي (3 أزرار قريبة)
+    {
+      id: 'stamps',
+      label: 'ملصقات',
+      angleDeg: 12,
+      radius: 86,
+      bg: 'bg-amber-500 text-white',
+      icon: <Stamp className="w-4 h-4" />,
+      action: () => {
+        setRadialOpen(false);
+        setActiveSubPanel('stamps');
+      },
+    },
+    {
+      id: 'note_voice',
+      label: 'ملاحظة',
+      angleDeg: 45,
+      radius: 86,
+      bg: 'bg-sky-600 text-white',
+      icon: <StickyNote className="w-4 h-4" />,
+      action: () => {
+        setRadialOpen(false);
+        setActiveSubPanel('note_voice');
+      },
+    },
+    {
+      id: 'attach',
+      label: 'إرفاق ملف',
+      angleDeg: 78,
+      radius: 86,
+      bg: 'bg-emerald-600 text-white',
+      icon: <Paperclip className="w-4 h-4" />,
+      action: () => {
+        setRadialOpen(false);
+        fileInputRef.current?.click();
+      },
+    },
+    // القوس الخارجي (4 أزرار دائرية)
+    {
+      id: 'calc',
+      label: 'حاسبة',
+      angleDeg: 8,
+      radius: 152,
+      bg: 'bg-slate-800 text-white',
+      icon: <Calculator className="w-4 h-4" />,
+      action: () => {
+        setRadialOpen(false);
+        setCalcOpen((v) => !v);
+      },
+    },
+    {
+      id: 'translate',
+      label: 'ترجمة',
+      angleDeg: 34,
+      radius: 152,
+      bg: 'bg-indigo-600 text-white',
+      icon: <Languages className="w-4 h-4" />,
+      action: () => {
+        setRadialOpen(false);
+        setActiveSubPanel('translate');
+        handleTranslateCurrentPage();
+      },
+    },
+    {
+      id: 'ai',
+      label: 'اسأل AI',
+      angleDeg: 60,
+      radius: 152,
+      bg: 'bg-purple-600 text-white',
+      icon: <Sparkles className="w-4 h-4" />,
+      action: () => {
+        setRadialOpen(false);
+        setActiveSubPanel('ai');
+      },
+    },
+    {
+      id: 'draw',
+      label: 'تظليل',
+      angleDeg: 86,
+      radius: 152,
+      bg: 'bg-rose-600 text-white',
+      icon: <Highlighter className="w-4 h-4" />,
+      action: () => {
+        setRadialOpen(false);
+        setDrawMode(true);
+      },
+    },
+  ];
+
+  return (
+    <div dir="rtl" className="fixed inset-0 z-40 bg-slate-100 dark:bg-slate-950 flex flex-col">
+      {/* 1. الشريط العلوي النظيف: زر الرجوع + عنوان الملف فقط */}
+      <header className="h-12 px-3 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+        <div className="flex items-center gap-2 min-w-0">
+          <button
+            type="button"
+            onClick={handleCloseReader}
+            className="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-800 dark:text-slate-100 active:scale-90 transition shrink-0"
+            aria-label="رجوع"
+          >
+            <ArrowRight className="w-5 h-5" />
+          </button>
+          <h1 className="text-sm font-bold text-slate-900 dark:text-white truncate">
+            {docTitle}
+          </h1>
+        </div>
+
+        {/* شارة مستوى التكبير عند التكبير فقط مع لمسة لإعادة الضبط */}
+        {zoom > 1.05 && (
+          <button
+            type="button"
+            onClick={() => setZoom(1)}
+            dir="ltr"
+            className="px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-300 text-[11px] font-bold flex items-center gap-1 shrink-0"
+          >
+            <ZoomIn className="w-3 h-3" />
+            <span>{zoom.toFixed(1)}x</span>
+          </button>
+        )}
+      </header>
+
+      {/* شريط وضع التثبيت باللمس أو وضع التظليل */}
+      {pendingPinDraft && (
+        <div className="bg-blue-600 text-white px-3 py-1.5 text-xs font-medium flex items-center justify-between">
+          <span>المس أي نقطة في الصفحة لتثبيت: {pendingPinDraft.label}</span>
+          <button
+            type="button"
+            onClick={() => setPendingPinDraft(null)}
+            className="p-1 rounded-full bg-white/20"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {drawMode && (
+        <div className="bg-slate-900 text-white px-3 py-1.5 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            {PEN_COLORS.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                onClick={() => setActivePen(c)}
+                style={{ backgroundColor: c.hex }}
+                className={`w-6 h-6 rounded-full transition ${
+                  activePen.id === c.id ? 'ring-2 ring-white scale-110' : 'opacity-75'
+                }`}
+              />
+            ))}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleUndoStroke}
+              className="px-2 py-1 rounded-lg bg-slate-800 text-xs flex items-center gap-1"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+              <span>تراجع</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setDrawMode(false)}
+              className="px-2.5 py-1 rounded-lg bg-emerald-600 text-xs font-bold flex items-center gap-1"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>تم</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* 2. منطقة عرض صفحات الـ PDF مرتبة من 1 إلى N بدقة فائقة */}
+      <div
+        ref={viewportBoxRef}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+        className="flex-1 overflow-auto p-2 space-y-3"
+      >
+        {loading && (
+          <div className="h-full flex items-center justify-center">
+            <div className="w-8 h-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
+          </div>
+        )}
+
+        {loadError && (
+          <div className="h-full flex items-center justify-center text-xs text-rose-500 font-medium">
+            {loadError}
+          </div>
+        )}
+
+        {!loading && !loadError && pdfDoc && (
+          <div
+            style={{
+              transform: livePinchRatio !== 1 ? `scale(${livePinchRatio})` : undefined,
+              transformOrigin: 'top center',
+            }}
+            className="flex flex-col items-center gap-3 pb-24"
+          >
+            {Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
+              <PdfHighDpiPage
+                key={pageNum}
+                pdfDoc={pdfDoc}
+                pageNumber={pageNum}
+                containerWidth={containerWidth}
+                zoom={zoom}
+                pins={pins.filter((p) => p.pageNumber === pageNum)}
+                strokes={strokesByPage[pageNum] || []}
+                drawMode={drawMode}
+                activePen={activePen}
+                pendingPinDraft={pendingPinDraft}
+                onPlacePin={handlePlacePin}
+                onSelectPin={setOpenedPin}
+                onAddStroke={handleAddStroke}
+                onPageVisible={handlePageVisible}
+              />
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 3. مربع رقم الصفحة الصغير العائم في الزاوية السفلية اليمنى */}
+      {numPages > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            setJumpInput(String(currentPage));
+            setActiveSubPanel('jump_page');
+          }}
+          dir="ltr"
+          className="fixed bottom-4 right-4 z-40 h-9 px-3 rounded-xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border border-slate-200 dark:border-slate-700 shadow-lg text-xs font-bold text-slate-800 dark:text-slate-100 active:scale-95 transition"
+        >
+          {currentPage} / {numPages}
+        </button>
+      )}
+
+      {/* 4. زر الإضافات الدائري (+) والقوس الدائري المروحي الحقيقي حوله */}
+      {radialOpen && (
+        <div
+          onClick={() => setRadialOpen(false)}
+          className="fixed inset-0 z-40 bg-slate-950/25 backdrop-blur-[1px]"
+        />
+      )}
+
+      <div className="fixed bottom-4 left-4 z-50">
+        {/* أزرار القوس الدائري المروحي */}
+        {radialOpen &&
+          radialItems.map((item) => {
+            const rad = (item.angleDeg * Math.PI) / 180;
+            const tx = Math.round(item.radius * Math.cos(rad));
+            const ty = Math.round(item.radius * Math.sin(rad));
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={item.action}
+                style={{
+                  transform: `translate(${tx}px, -${ty}px)`,
+                }}
+                className="absolute bottom-0 left-0 flex flex-col items-center gap-0.5 transition-transform duration-200 active:scale-90"
+              >
+                <div
+                  className={`w-10 h-10 rounded-full ${item.bg} shadow-lg flex items-center justify-center ring-2 ring-white dark:ring-slate-900`}
+                >
+                  {item.icon}
+                </div>
+                <span className="text-[9px] font-bold px-1.5 py-0.2 rounded-full bg-white/95 dark:bg-slate-900/95 text-slate-800 dark:text-slate-100 shadow-xs whitespace-nowrap">
+                  {item.label}
+                </span>
+              </button>
+            );
+          })}
+
+        {/* الزر الدائري المركزي (+) / (X) */}
+        <button
+          type="button"
+          onClick={() => setRadialOpen((v) => !v)}
+          className={`relative w-12 h-12 rounded-full shadow-xl flex items-center justify-center transition-transform duration-200 active:scale-90 ${
+            radialOpen
+              ? 'bg-slate-900 text-white rotate-45'
+              : 'bg-blue-600 text-white'
+          }`}
+          aria-label="أدوات القارئ"
+        >
+          <Plus className="w-6 h-6" />
+        </button>
+      </div>
+
+      {/* حقل رفع الملفات المخفي */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        accept=".pdf,image/*"
+        onChange={handleAttachFileSelected}
+        className="hidden"
+      />
+
+      {/* الحاسبة العلمية العائمة */}
+      {calcOpen && (
+        <FloatingScientificCalculator
+          onClose={() => setCalcOpen(false)}
+          onPinResult={(expr, res) => {
+            setCalcOpen(false);
+            setPendingPinDraft({
+              kind: 'calc',
+              label: `حساب: ${res}`,
+              content: `${expr} = ${res}`,
+            });
+          }}
+        />
+      )}
+
+      {/* --- النوافذ الفرعية النظيفة للأدوات --- */}
+
+      {/* أ) شريط الملصقات الجاهزة */}
+      {activeSubPanel === 'stamps' && (
+        <div className="fixed bottom-20 left-4 right-4 max-w-sm mx-auto z-50 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-3">
+          <div className="flex items-center justify-between mb-2">
+            <span className="text-xs font-bold">اختر ملصقاً لتثبيته على الصفحة</span>
+            <button onClick={() => setActiveSubPanel(null)}>
+              <X className="w-4 h-4 text-slate-400" />
+            </button>
+          </div>
+          <div className="grid grid-cols-5 gap-1.5">
+            {STAMPS.map((st) => (
+              <button
+                key={st.id}
+                type="button"
+                onClick={() => {
+                  setActiveSubPanel(null);
+                  setPendingPinDraft({
+                    kind: 'stamp',
+                    label: st.label,
+                    content: st.emoji,
+                  });
+                }}
+                className="p-2 rounded-xl bg-slate-50 dark:bg-slate-800 flex flex-col items-center gap-1 active:scale-95"
+              >
+                <span className="text-lg">{st.emoji}</span>
+                <span className="text-[10px] font-medium">{st.label}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* ب) إضافة ملاحظة مكتوبة أو ملصق صوتي */}
+      {activeSubPanel === 'note_voice' && (
+        <div className="fixed bottom-20 left-4 right-4 max-w-sm mx-auto z-50 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold">ملصق ملاحظة أو صوت</span>
+            <button onClick={() => setActiveSubPanel(null)}>
+              <X className="w-4 h-4 text-slate-400" />
+            </button>
+          </div>
+
+          <textarea
+            rows={2}
+            value={noteText}
+            onChange={(e) => setNoteText(e.target.value)}
+            placeholder="اكتب ملخصاً لتثبيته على الصفحة..."
+            className="w-full p-2 text-xs rounded-xl bg-slate-100 dark:bg-slate-800 outline-none resize-none"
+          />
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (!noteText.trim()) return;
+                setPendingPinDraft({
+                  kind: 'note',
+                  label: 'ملخص',
+                  content: noteText.trim(),
+                });
+                setNoteText('');
+                setActiveSubPanel(null);
+              }}
+              className="flex-1 h-8 rounded-xl bg-blue-600 text-white text-xs font-bold"
+            >
+              تثبيت الملاحظة
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleVoiceRecording}
+              className={`h-8 px-3 rounded-xl text-xs font-bold flex items-center gap-1.5 ${
+                isRecording
+                  ? 'bg-rose-600 text-white animate-pulse'
+                  : 'bg-sky-100 dark:bg-sky-950 text-sky-700 dark:text-sky-300'
+              }`}
+            >
+              {isRecording ? <Square className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              <span>{isRecording ? 'إيقاف' : 'تسجيل صوت'}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ج) بطاقة الترجمة الفورية */}
+      {activeSubPanel === 'translate' && (
+        <div className="fixed bottom-20 left-4 right-4 max-w-md mx-auto z-50 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-indigo-600">ترجمة الصفحة {currentPage}</span>
+            <button onClick={() => setActiveSubPanel(null)}>
+              <X className="w-4 h-4 text-slate-400" />
+            </button>
+          </div>
+
+          <div className="max-h-40 overflow-y-auto text-xs leading-relaxed text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl">
+            {translating ? 'جاري الترجمة...' : translatedText}
+          </div>
+
+          {translatedText && !translating && (
+            <button
+              type="button"
+              onClick={() => {
+                setPendingPinDraft({
+                  kind: 'translation',
+                  label: `ترجمة ص ${currentPage}`,
+                  content: translatedText,
+                });
+                setActiveSubPanel(null);
+              }}
+              className="w-full h-8 rounded-xl bg-indigo-600 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+            >
+              <Pin className="w-3.5 h-3.5" />
+              <span>تثبيت الترجمة كملصق في الصفحة</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* د) بطاقة اسأل AI */}
+      {activeSubPanel === 'ai' && (
+        <div className="fixed bottom-20 left-4 right-4 max-w-md mx-auto z-50 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-purple-600">اسأل AI عن الصفحة {currentPage}</span>
+            <button onClick={() => setActiveSubPanel(null)}>
+              <X className="w-4 h-4 text-slate-400" />
+            </button>
+          </div>
+
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              value={aiPromptInput}
+              onChange={(e) => setAiPromptInput(e.target.value)}
+              placeholder="اكتب سؤالك أو اتركه فارغاً للشرح..."
+              className="flex-1 h-8 px-2.5 text-xs rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+            />
+            <button
+              type="button"
+              onClick={handleAskAiPage}
+              disabled={aiLoading}
+              className="px-3 h-8 rounded-xl bg-purple-600 text-white text-xs font-bold"
+            >
+              {aiLoading ? '...' : 'إرسال'}
+            </button>
+          </div>
+
+          {aiResponseText && (
+            <>
+              <div className="max-h-40 overflow-y-auto text-xs leading-relaxed text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800/60 p-2.5 rounded-xl whitespace-pre-wrap">
+                {aiResponseText}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingPinDraft({
+                    kind: 'ai',
+                    label: 'شرح AI',
+                    content: aiResponseText,
+                  });
+                  setActiveSubPanel(null);
+                }}
+                className="w-full h-8 rounded-xl bg-purple-600 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+              >
+                <Pin className="w-3.5 h-3.5" />
+                <span>تثبيت الرد كملصق في الصفحة</span>
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* هـ) الانتقال السريع لرقم صفحة */}
+      {activeSubPanel === 'jump_page' && (
+        <div className="fixed bottom-16 right-4 z-50 w-44 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-3 space-y-2">
+          <div className="flex items-center justify-between text-[11px] font-bold">
+            <span>انتقال إلى صفحة</span>
+            <button onClick={() => setActiveSubPanel(null)}>
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex gap-1.5">
+            <input
+              type="number"
+              min={1}
+              max={numPages}
+              value={jumpInput}
+              onChange={(e) => setJumpInput(e.target.value)}
+              className="w-full h-8 px-2 text-xs rounded-lg bg-slate-100 dark:bg-slate-800 text-center font-bold outline-none"
+              autoFocus
+            />
+            <button
+              type="button"
+              onClick={() => {
+                jumpToPage(Number(jumpInput) || 1);
+                setActiveSubPanel(null);
+              }}
+              className="px-2.5 h-8 rounded-lg bg-blue-600 text-white text-xs font-bold"
+            >
+              اذهب
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* و) نافذة عرض الملصق أو الملف المرفق عند النقر على أيقونته */}
+      {openedPin && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-2xl p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5 font-bold text-xs truncate">
+                <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                <span className="truncate">{openedPin.label}</span>
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => handleDeletePin(openedPin.id)}
+                  className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600"
+                  aria-label="حذف الملصق"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOpenedPin(null)}
+                  className="p-1.5 rounded-lg bg-slate-100 dark:bg-slate-800"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {openedPin.content && (
+              <div className="max-h-60 overflow-y-auto text-xs leading-relaxed bg-slate-50 dark:bg-slate-800/60 p-3 rounded-xl whitespace-pre-wrap">
+                {openedPin.content}
+              </div>
+            )}
+
+            {openedPin.kind === 'voice' && openedPin.fileDataUrl && (
+              <audio controls src={openedPin.fileDataUrl} className="w-full h-10" />
+            )}
+
+            {openedPin.kind === 'file' && openedPin.fileDataUrl && (
+              <div className="max-h-80 overflow-auto rounded-xl border border-slate-200 dark:border-slate-700">
+                {openedPin.fileMime?.startsWith('image/') ? (
+                  <img
+                    src={openedPin.fileDataUrl}
+                    alt={openedPin.fileName}
+                    className="w-full h-auto block"
+                  />
+                ) : (
+                  <iframe
+                    src={openedPin.fileDataUrl}
+                    title={openedPin.fileName}
+                    className="w-full h-72 border-0"
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default PdfReader;

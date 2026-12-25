@@ -1,0 +1,1283 @@
+import React, { useState, useEffect, useMemo, useRef } from 'react';
+import {
+  Search,
+  Archive,
+  Plus,
+  CheckCircle2,
+  Clock,
+  FileText,
+  Palmtree,
+  X,
+  Check,
+  ChevronRight,
+  ChevronLeft,
+  MapPin,
+  User,
+  Trash2,
+  Sparkles,
+  Calendar
+} from 'lucide-react';
+
+// --- أنواع البيانات ---
+export interface LectureItem {
+  id: string;
+  subjectName: string;
+  day: string; // السبت .. الجمعة
+  startTime: string;
+  endTime: string;
+  room?: string;
+  instructor?: string;
+}
+
+export interface StudyPlan {
+  id: string;
+  title: string;
+  startDate: string; // YYYY-MM-DD
+  endDate: string;   // YYYY-MM-DD
+  weeklyOffDays: number[]; // 0 = الأحد ... 6 = السبت
+  theme: 'default' | 'emerald' | 'indigo' | 'amber';
+  lectures: LectureItem[];
+}
+
+export interface TimelineEvent {
+  id: string;
+  type: 'exam' | 'assignment' | 'occasion' | 'activity';
+  title: string;
+  subjectName?: string;
+  startDate: string; // YYYY-MM-DD
+  endDate?: string;  // YYYY-MM-DD للمناسبات الممتدة
+  completed?: boolean;
+  bgStyle?: 'none' | 'ramadan' | 'exams' | 'holiday';
+}
+
+type TimelineScale = 'day' | 'week' | 'month' | 'semester';
+
+const DAYS_AR = [
+  { index: 6, label: 'السبت' },
+  { index: 0, label: 'الأحد' },
+  { index: 1, label: 'الاثنين' },
+  { index: 2, label: 'الثلاثاء' },
+  { index: 3, label: 'الأربعاء' },
+  { index: 4, label: 'الخميس' },
+  { index: 5, label: 'الجمعة' },
+];
+
+const DAY_NAMES_BY_JS_INDEX = [
+  'الأحد',
+  'الاثنين',
+  'الثلاثاء',
+  'الأربعاء',
+  'الخميس',
+  'الجمعة',
+  'السبت',
+];
+
+// --- التخزين المحلي الأوفلاين (IndexedDB + Fallback) ---
+const DB_NAME = 'smax_planner_db';
+const STORE_NAME = 'planner_store';
+const STATE_KEY = 'tasks_tab_v2';
+
+function savePlannerToIDB(data: {
+  plans: StudyPlan[];
+  activePlanId: string;
+  events: TimelineEvent[];
+}) {
+  try {
+    localStorage.setItem(STATE_KEY, JSON.stringify(data));
+  } catch {}
+  try {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME);
+      }
+    };
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(STORE_NAME, 'readwrite');
+      tx.objectStore(STORE_NAME).put(data, STATE_KEY);
+    };
+  } catch {}
+}
+
+function loadPlannerFromIDB(): Promise<{
+  plans: StudyPlan[];
+  activePlanId: string;
+  events: TimelineEvent[];
+} | null> {
+  return new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME);
+        }
+      };
+      req.onsuccess = () => {
+        const db = req.result;
+        const tx = db.transaction(STORE_NAME, 'readonly');
+        const getReq = tx.objectStore(STORE_NAME).get(STATE_KEY);
+        getReq.onsuccess = () => {
+          if (getReq.result) {
+            resolve(getReq.result);
+          } else {
+            const ls = localStorage.getItem(STATE_KEY);
+            resolve(ls ? JSON.parse(ls) : null);
+          }
+        };
+        getReq.onerror = () => resolve(null);
+      };
+      req.onerror = () => {
+        const ls = localStorage.getItem(STATE_KEY);
+        resolve(ls ? JSON.parse(ls) : null);
+      };
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+// --- دوال التاريخ الهجري والميلادي الآمنة ---
+function formatHijriShort(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('ar-SA-u-ca-islamic', {
+      day: 'numeric',
+      month: 'short',
+    }).format(date);
+  } catch {
+    return '';
+  }
+}
+
+function formatHijriFull(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('ar-SA-u-ca-islamic', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    }).format(date);
+  } catch {
+    return '';
+  }
+}
+
+function formatGregorianShort(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('ar-EG', {
+      day: 'numeric',
+      month: 'numeric',
+    }).format(date);
+  } catch {
+    return `${date.getDate()}/${date.getMonth() + 1}`;
+  }
+}
+
+function formatGregorianFull(date: Date): string {
+  try {
+    return new Intl.DateTimeFormat('ar-EG', {
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric',
+    }).format(date);
+  } catch {
+    return date.toLocaleDateString('ar');
+  }
+}
+
+function toISODate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function parseISODate(str: string): Date {
+  const [y, m, d] = str.split('-').map(Number);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+
+// --- المكون الرئيسي ---
+export const TasksTab: React.FC<any> = (props) => {
+  const now = useMemo(() => new Date(), []);
+  const todayISO = useMemo(() => toISODate(now), [now]);
+
+  // خطة افتراضية نظيفة عند التشغيل لأول مرة
+  const defaultPlan: StudyPlan = useMemo(() => {
+    const start = new Date(now.getFullYear(), now.getMonth(), 1);
+    const end = new Date(now.getFullYear(), now.getMonth() + 3, 28);
+    return {
+      id: 'default-plan',
+      title: 'الفصل الحالي',
+      startDate: toISODate(start),
+      endDate: toISODate(end),
+      weeklyOffDays: [4, 5], // الخميس والجمعة
+      theme: 'default',
+      lectures: [],
+    };
+  }, [now]);
+
+  const [plans, setPlans] = useState<StudyPlan[]>([defaultPlan]);
+  const [activePlanId, setActivePlanId] = useState<string>('default-plan');
+  const [events, setEvents] = useState<TimelineEvent[]>([]);
+  const [loaded, setLoaded] = useState(false);
+
+  // حالات الواجهة
+  const [scale, setScale] = useState<TimelineScale>('week');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [addSheetOpen, setAddSheetOpen] = useState(false);
+  const [addMode, setAddMode] = useState<'menu' | 'plan' | 'event'>('menu');
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+
+  // عجلة المحاضرات اليومية (اليوم المحدد)
+  const [selectedDayIdx, setSelectedDayIdx] = useState<number>(now.getDay());
+  const touchStartX = useRef<number | null>(null);
+
+  // حقول إضافة خطة جديدة
+  const [planTitle, setPlanTitle] = useState('');
+  const [planStart, setPlanStart] = useState(todayISO);
+  const [planEnd, setPlanEnd] = useState(() => {
+    const d = new Date(now);
+    d.setMonth(d.getMonth() + 4);
+    return toISODate(d);
+  });
+  const [planOffDays, setPlanOffDays] = useState<number[]>([4, 5]);
+  const [planTheme, setPlanTheme] = useState<'default' | 'emerald' | 'indigo' | 'amber'>('default');
+  const [planLectures, setPlanLectures] = useState<LectureItem[]>([]);
+  const [lecSubject, setLecSubject] = useState('');
+  const [lecDay, setLecDay] = useState('السبت');
+  const [lecStart, setLecStart] = useState('08:00');
+  const [lecEnd, setLecEnd] = useState('10:00');
+  const [lecRoom, setLecRoom] = useState('');
+  const [lecInstructor, setLecInstructor] = useState('');
+
+  // حقول إضافة حدث / اختبار / تكليف / مناسبة
+  const [evType, setEvType] = useState<'exam' | 'assignment' | 'occasion' | 'activity'>('exam');
+  const [evTitle, setEvTitle] = useState('');
+  const [evSubject, setEvSubject] = useState('');
+  const [evStartDate, setEvStartDate] = useState(todayISO);
+  const [evEndDate, setEvEndDate] = useState('');
+  const [evBgStyle, setEvBgStyle] = useState<'none' | 'ramadan' | 'exams' | 'holiday'>('none');
+
+  // تحميل البيانات من IndexedDB والتفعيل التلقائي للخطط المستقبلية
+  useEffect(() => {
+    loadPlannerFromIDB().then((saved) => {
+      if (saved && saved.plans?.length) {
+        let currentActiveId = saved.activePlanId || saved.plans[0].id;
+        // تفعيل الخطة المستقبلية تلقائياً إذا حان تاريخ بدايتها
+        const duePlan = saved.plans.find(
+          (p) => p.startDate <= todayISO && p.endDate >= todayISO && p.id !== 'default-plan'
+        );
+        if (duePlan && currentActiveId === 'default-plan') {
+          currentActiveId = duePlan.id;
+        }
+        setPlans(saved.plans);
+        setActivePlanId(currentActiveId);
+        setEvents(saved.events || []);
+      }
+      setLoaded(true);
+    });
+  }, [todayISO]);
+
+  // الحفظ التلقائي عند أي تغيير
+  useEffect(() => {
+    if (!loaded) return;
+    savePlannerToIDB({ plans, activePlanId, events });
+    const active = plans.find((p) => p.id === activePlanId);
+    if (active && props?.onSubjectsSync) {
+      const uniqueSubjects = Array.from(new Set(active.lectures.map((l) => l.subjectName)));
+      props.onSubjectsSync(uniqueSubjects);
+    }
+  }, [plans, activePlanId, events, loaded]);
+
+  const activePlan = useMemo(
+    () => plans.find((p) => p.id === activePlanId) || plans[0] || defaultPlan,
+    [plans, activePlanId, defaultPlan]
+  );
+
+  // إحصائيات الخطة الحالية (أرقام وأيقونات فقط)
+  const stats = useMemo(() => {
+    const completedAssignments = events.filter((e) => e.type === 'assignment' && e.completed).length;
+    const pendingAssignments = events.filter((e) => e.type === 'assignment' && !e.completed).length;
+    const upcomingExams = events.filter((e) => e.type === 'exam' && e.startDate >= todayISO).length;
+
+    // حساب أيام الإجازة في الخطة
+    let offCount = 0;
+    const s = parseISODate(activePlan.startDate);
+    const e = parseISODate(activePlan.endDate);
+    const cursor = new Date(s);
+    let safety = 0;
+    while (cursor <= e && safety < 400) {
+      if (activePlan.weeklyOffDays.includes(cursor.getDay())) offCount++;
+      cursor.setDate(cursor.getDate() + 1);
+      safety++;
+    }
+    return { completedAssignments, pendingAssignments, upcomingExams, offCount };
+  }, [events, activePlan, todayISO]);
+
+  // حساب نافذة المخطط الزمني والخطوط الرأسية
+  const timelineData = useMemo(() => {
+    let rangeStart = new Date(now);
+    let rangeEnd = new Date(now);
+    let ticks: { pct: number; hijri: string; gregorian: string }[] = [];
+
+    if (scale === 'day') {
+      rangeStart.setHours(0, 0, 0, 0);
+      rangeEnd.setHours(23, 59, 59, 999);
+      const hours = [0, 6, 12, 18, 24];
+      ticks = hours.map((h) => {
+        const d = new Date(rangeStart);
+        d.setHours(h);
+        return {
+          pct: (h / 24) * 100,
+          hijri: h === 0 || h === 24 ? formatHijriShort(d) : `${h}:00`,
+          gregorian: `${h}:00`,
+        };
+      });
+    } else if (scale === 'week') {
+      // بداية الأسبوع من السبت
+      const diffToSat = (now.getDay() + 1) % 7;
+      rangeStart.setDate(now.getDate() - diffToSat);
+      rangeStart.setHours(0, 0, 0, 0);
+      rangeEnd = new Date(rangeStart);
+      rangeEnd.setDate(rangeStart.getDate() + 6);
+      rangeEnd.setHours(23, 59, 59, 999);
+
+      for (let i = 0; i <= 6; i++) {
+        const d = new Date(rangeStart);
+        d.setDate(rangeStart.getDate() + i);
+        ticks.push({
+          pct: (i / 6) * 100,
+          hijri: formatHijriShort(d),
+          gregorian: formatGregorianShort(d),
+        });
+      }
+    } else if (scale === 'month') {
+      rangeStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0);
+      rangeEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59);
+      const totalDays = rangeEnd.getDate();
+      const markers = [1, 8, 15, 22, totalDays];
+      ticks = markers.map((dayNum) => {
+        const d = new Date(now.getFullYear(), now.getMonth(), dayNum);
+        return {
+          pct: ((dayNum - 1) / Math.max(totalDays - 1, 1)) * 100,
+          hijri: formatHijriShort(d),
+          gregorian: formatGregorianShort(d),
+        };
+      });
+    } else {
+      // فصل دراسي
+      rangeStart = parseISODate(activePlan.startDate);
+      rangeStart.setHours(0, 0, 0, 0);
+      rangeEnd = parseISODate(activePlan.endDate);
+      rangeEnd.setHours(23, 59, 59, 999);
+      const totalMs = Math.max(rangeEnd.getTime() - rangeStart.getTime(), 86400000);
+      for (let i = 0; i <= 4; i++) {
+        const d = new Date(rangeStart.getTime() + (totalMs * i) / 4);
+        ticks.push({
+          pct: (i / 4) * 100,
+          hijri: formatHijriShort(d),
+          gregorian: formatGregorianShort(d),
+        });
+      }
+    }
+
+    const totalSpan = Math.max(rangeEnd.getTime() - rangeStart.getTime(), 1);
+    const getPct = (dateObj: Date) =>
+      Math.max(0, Math.min(100, ((dateObj.getTime() - rangeStart.getTime()) / totalSpan) * 100));
+
+    // موقع اللحظة الحالية
+    const nowPct = getPct(now);
+
+    // الفترات الخضراء للإجازات الأسبوعية والرسمية
+    const greenZones: { startPct: number; widthPct: number }[] = [];
+    const dayCursor = new Date(rangeStart);
+    dayCursor.setHours(0, 0, 0, 0);
+    let guard = 0;
+    while (dayCursor <= rangeEnd && guard < 200) {
+      if (activePlan.weeklyOffDays.includes(dayCursor.getDay())) {
+        const dStart = new Date(dayCursor);
+        const dEnd = new Date(dayCursor);
+        dEnd.setHours(23, 59, 59, 999);
+        const sPct = getPct(dStart);
+        const ePct = getPct(dEnd);
+        if (ePct > sPct) {
+          greenZones.push({ startPct: sPct, widthPct: Math.max(ePct - sPct, 1.5) });
+        }
+      }
+      dayCursor.setDate(dayCursor.getDate() + 1);
+      guard++;
+    }
+
+    // المناسبات ذات الخلفية المزخرفة (مثل رمضان)
+    const occasionBands = events
+      .filter((ev) => ev.bgStyle && ev.bgStyle !== 'none')
+      .map((ev) => {
+        const s = parseISODate(ev.startDate);
+        s.setHours(0, 0, 0, 0);
+        const e = parseISODate(ev.endDate || ev.startDate);
+        e.setHours(23, 59, 59, 999);
+        if (e < rangeStart || s > rangeEnd) return null;
+        const sPct = getPct(s);
+        const ePct = getPct(e);
+        return {
+          id: ev.id,
+          style: ev.bgStyle,
+          startPct: sPct,
+          widthPct: Math.max(ePct - sPct, 4),
+        };
+      })
+      .filter(Boolean) as { id: string; style: string; startPct: number; widthPct: number }[];
+
+    // نقاط الاختبارات والتكاليف على الشريط
+    const pointEvents = events
+      .filter((ev) => ev.type === 'exam' || ev.type === 'assignment')
+      .map((ev) => {
+        const d = parseISODate(ev.startDate);
+        d.setHours(12, 0, 0, 0);
+        if (d < rangeStart || d > rangeEnd) return null;
+        return { ...ev, pct: getPct(d) };
+      })
+      .filter(Boolean) as (TimelineEvent & { pct: number })[];
+
+    return { ticks, nowPct, greenZones, occasionBands, pointEvents };
+  }, [scale, now, activePlan, events]);
+
+  // محاضرات اليوم المختار في العجلة
+  const selectedDayName = DAY_NAMES_BY_JS_INDEX[selectedDayIdx];
+  const dayLectures = useMemo(() => {
+    return activePlan.lectures.filter((l) => {
+      const matchDay = l.day === selectedDayName;
+      if (!searchQuery.trim()) return matchDay;
+      const q = searchQuery.trim().toLowerCase();
+      return (
+        matchDay &&
+        (l.subjectName.toLowerCase().includes(q) ||
+          (l.room && l.room.toLowerCase().includes(q)) ||
+          (l.instructor && l.instructor.toLowerCase().includes(q)))
+      );
+    });
+  }, [activePlan, selectedDayName, searchQuery]);
+
+  // تدوير عجلة الأيام
+  const stepDayWheel = (dir: -1 | 1) => {
+    const order = [6, 0, 1, 2, 3, 4, 5]; // السبت -> الجمعة
+    const pos = order.indexOf(selectedDayIdx);
+    const nextPos = (pos + dir + 7) % 7;
+    setSelectedDayIdx(order[nextPos]);
+  };
+
+  // إضافة محاضرة أثناء إنشاء خطة
+  const handleAddLectureToDraft = () => {
+    if (!lecSubject.trim()) return;
+    setPlanLectures((prev) => [
+      ...prev,
+      {
+        id: `lec-${Date.now()}`,
+        subjectName: lecSubject.trim(),
+        day: lecDay,
+        startTime: lecStart,
+        endTime: lecEnd,
+        room: lecRoom.trim() || undefined,
+        instructor: lecInstructor.trim() || undefined,
+      },
+    ]);
+    setLecSubject('');
+    setLecRoom('');
+    setLecInstructor('');
+  };
+
+  // حفظ خطة جديدة
+  const handleSavePlan = () => {
+    if (!planTitle.trim()) return;
+    const newPlan: StudyPlan = {
+      id: `plan-${Date.now()}`,
+      title: planTitle.trim(),
+      startDate: planStart,
+      endDate: planEnd,
+      weeklyOffDays: planOffDays,
+      theme: planTheme,
+      lectures: planLectures,
+    };
+    setPlans((prev) => [newPlan, ...prev]);
+    // إذا كانت الخطة حالية تفعل فوراً، وإذا كانت مستقبلية تبقى معلّقة حتى يحين تاريخها
+    if (planStart <= todayISO) {
+      setActivePlanId(newPlan.id);
+    }
+    setPlanTitle('');
+    setPlanLectures([]);
+    setAddSheetOpen(false);
+    setAddMode('menu');
+  };
+
+  // حفظ حدث / اختبار / تكليف / مناسبة
+  const handleSaveEvent = () => {
+    if (!evTitle.trim()) return;
+    const newEv: TimelineEvent = {
+      id: `ev-${Date.now()}`,
+      type: evType,
+      title: evTitle.trim(),
+      subjectName: evSubject.trim() || undefined,
+      startDate: evStartDate,
+      endDate: evEndDate || undefined,
+      completed: false,
+      bgStyle: evBgStyle,
+    };
+    setEvents((prev) => [...prev, newEv]);
+    setEvTitle('');
+    setEvSubject('');
+    setEvEndDate('');
+    setEvBgStyle('none');
+    setAddSheetOpen(false);
+    setAddMode('menu');
+  };
+
+  const toggleEventCompleted = (id: string) => {
+    setEvents((prev) =>
+      prev.map((ev) => (ev.id === id ? { ...ev, completed: !ev.completed } : ev))
+    );
+  };
+
+  const deleteEvent = (id: string) => {
+    setEvents((prev) => prev.filter((ev) => ev.id !== id));
+    setSelectedEventId(null);
+  };
+
+  const selectedEvent = events.find((e) => e.id === selectedEventId) || null;
+
+  const planThemeClasses: Record<string, string> = {
+    default: 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800',
+    emerald: 'bg-emerald-50/40 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900',
+    indigo: 'bg-indigo-50/40 dark:bg-indigo-950/20 border-indigo-200 dark:border-indigo-900',
+    amber: 'bg-amber-50/40 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900',
+  };
+
+  return (
+    <div dir="rtl" className="flex flex-col gap-2.5 px-3 pt-2 pb-24 select-none">
+      {/* 1. الشريط العلوي المدمج: بحث + أرشيف + زر (+) */}
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => setSearchOpen((v) => !v)}
+            className="w-8 h-8 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 active:scale-95 transition"
+            aria-label="بحث"
+          >
+            <Search className="w-4 h-4" />
+          </button>
+
+          <button
+            onClick={() => setArchiveOpen(true)}
+            className="h-8 px-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 active:scale-95 transition"
+          >
+            <Archive className="w-4 h-4 text-blue-600" />
+            <span className="truncate max-w-[110px]">{activePlan.title}</span>
+          </button>
+        </div>
+
+        <button
+          onClick={() => {
+            setAddMode('menu');
+            setAddSheetOpen(true);
+          }}
+          className="w-8 h-8 rounded-full bg-blue-600 text-white flex items-center justify-center shadow-sm active:scale-95 transition"
+          aria-label="إضافة"
+        >
+          <Plus className="w-4 h-4" />
+        </button>
+      </div>
+
+      {/* حقل البحث المدمج عند الفتح */}
+      {searchOpen && (
+        <div className="relative">
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="مادة، قاعة، دكتور..."
+            className="w-full h-8 px-3 text-xs rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 outline-none"
+            autoFocus
+          />
+          {searchQuery && (
+            <button
+              onClick={() => setSearchQuery('')}
+              className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* 2. لوحة الإحصائيات المصغّرة (أيقونات وأرقام فقط) */}
+      <div className="grid grid-cols-4 gap-1.5">
+        <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-100 dark:border-emerald-900/50 p-2 flex flex-col items-center justify-center gap-0.5">
+          <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+          <span className="text-sm font-bold text-emerald-700 dark:text-emerald-400">
+            {stats.completedAssignments}
+          </span>
+          <span className="text-[10px] text-emerald-700/80 dark:text-emerald-300/80">مسلّمة</span>
+        </div>
+
+        <div className="rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-100 dark:border-amber-900/50 p-2 flex flex-col items-center justify-center gap-0.5">
+          <Clock className="w-4 h-4 text-amber-600" />
+          <span className="text-sm font-bold text-amber-700 dark:text-amber-400">
+            {stats.pendingAssignments}
+          </span>
+          <span className="text-[10px] text-amber-700/80 dark:text-amber-300/80">معلّقة</span>
+        </div>
+
+        <div className="rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-100 dark:border-rose-900/50 p-2 flex flex-col items-center justify-center gap-0.5">
+          <FileText className="w-4 h-4 text-rose-600" />
+          <span className="text-sm font-bold text-rose-700 dark:text-rose-400">
+            {stats.upcomingExams}
+          </span>
+          <span className="text-[10px] text-rose-700/80 dark:text-rose-300/80">اختبارات</span>
+        </div>
+
+        <div className="rounded-xl bg-teal-50 dark:bg-teal-950/30 border border-teal-100 dark:border-teal-900/50 p-2 flex flex-col items-center justify-center gap-0.5">
+          <Palmtree className="w-4 h-4 text-teal-600" />
+          <span className="text-sm font-bold text-teal-700 dark:text-teal-400">
+            {stats.offCount}
+          </span>
+          <span className="text-[10px] text-teal-700/80 dark:text-teal-300/80">إجازات</span>
+        </div>
+      </div>
+
+      {/* 3. المخطط الزمني العام المزدوج (هجري أعلى / شريط وسط / ميلادي أسفل) */}
+      <div className={`rounded-2xl border p-2.5 shadow-sm ${planThemeClasses[activePlan.theme]}`}>
+        {/* أزرار تبديل وضع المخطط */}
+        <div className="flex items-center justify-between mb-2">
+          <div className="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5">
+            {(
+              [
+                { id: 'day', label: 'يوم' },
+                { id: 'week', label: 'أسبوع' },
+                { id: 'month', label: 'شهر' },
+                { id: 'semester', label: 'فصل' },
+              ] as { id: TimelineScale; label: string }[]
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                onClick={() => setScale(tab.id)}
+                className={`px-2.5 py-0.5 rounded-md text-[11px] font-medium transition ${
+                  scale === tab.id
+                    ? 'bg-white dark:bg-slate-700 text-blue-600 dark:text-blue-400 shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
+
+          {/* شارة الخطط المستقبلية المعلّقة إن وُجدت */}
+          {plans.some((p) => p.startDate > todayISO) && (
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-300 font-medium">
+              خطة قادمة معلّقة
+            </span>
+          )}
+        </div>
+
+        {/* حاوية المخطط الهندسي (ارتفاع ثابت 144px لمنع أي تداخل) */}
+        <div className="relative h-[144px] w-full px-3">
+          {/* الطبقة الخلفية للمناسبات (فوانيس وهلال لرمضان أو خلفيات المناسبات) */}
+          {timelineData.occasionBands.map((band) => (
+            <div
+              key={band.id}
+              style={{ right: `${band.startPct}%`, width: `${band.widthPct}%` }}
+              className={`absolute top-5 bottom-5 rounded-lg pointer-events-none overflow-hidden flex items-center justify-around ${
+                band.style === 'ramadan'
+                  ? 'bg-amber-400/15 border border-amber-400/30'
+                  : band.style === 'exams'
+                  ? 'bg-rose-400/10 border border-rose-400/20'
+                  : 'bg-emerald-400/10'
+              }`}
+            >
+              {band.style === 'ramadan' && (
+                <div className="flex items-center gap-3 opacity-35 text-amber-600">
+                  <svg className="w-5 h-5" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z" />
+                  </svg>
+                  <svg className="w-5 h-5" viewBox="0 0 24 24" fill="currentColor">
+                    <path d="M9 2h6l1 3h2l-1.5 13h-9L6 5h2l1-3zm1 6v7h4V8h-4zm1 12h2v2h-2v-2z" />
+                  </svg>
+                </div>
+              )}
+            </div>
+          ))}
+
+          {/* الخطوط الرأسية الطويلة + التقويم الهجري في الأعلى + الميلادي في الأسفل */}
+          {timelineData.ticks.map((tick, idx) => (
+            <div
+              key={idx}
+              style={{ right: `${tick.pct}%` }}
+              className="absolute top-0 bottom-0 translate-x-1/2 flex flex-col items-center justify-between pointer-events-none"
+            >
+              {/* النهاية العلوية: التقويم الهجري */}
+              <span className="text-[9px] font-medium text-emerald-700 dark:text-emerald-400 whitespace-nowrap bg-white/80 dark:bg-slate-900/80 px-0.5 rounded">
+                {tick.hijri}
+              </span>
+
+              {/* الخط الرأسي الممتد من الأعلى إلى الأسفل */}
+              <div className="w-[1px] flex-1 bg-slate-200 dark:bg-slate-700/80 my-0.5" />
+
+              {/* النهاية السفلية: التقويم الميلادي */}
+              <span className="text-[9px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap bg-white/80 dark:bg-slate-900/80 px-0.5 rounded">
+                {tick.gregorian}
+              </span>
+            </div>
+          ))}
+
+          {/* شريط التقدم الأفقي في منتصف المخطط تماماً */}
+          <div className="absolute left-3 right-3 top-1/2 -translate-y-1/2 h-2.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-visible">
+            {/* التقدم المنقضي */}
+            <div
+              style={{ width: `${timelineData.nowPct}%` }}
+              className="absolute right-0 top-0 bottom-0 rounded-full bg-blue-500/80"
+            />
+
+            {/* الإجازات الأسبوعية والرسمية كفترات خضراء فقط */}
+            {timelineData.greenZones.map((gz, i) => (
+              <div
+                key={i}
+                style={{ right: `${gz.startPct}%`, width: `${gz.widthPct}%` }}
+                className="absolute top-0 bottom-0 bg-emerald-500 rounded opacity-90"
+              />
+            ))}
+
+            {/* مؤشر اللحظة الحالية */}
+            <div
+              style={{ right: `${timelineData.nowPct}%` }}
+              className="absolute top-1/2 -translate-y-1/2 translate-x-1/2 w-3 h-3 rounded-full bg-blue-600 ring-2 ring-white dark:ring-slate-900 z-10"
+            />
+
+            {/* دوائر الاختبارات والتكاليف الصغيرة (18px) */}
+            {timelineData.pointEvents.map((ev) => (
+              <button
+                key={ev.id}
+                onClick={() => setSelectedEventId(ev.id === selectedEventId ? null : ev.id)}
+                style={{ right: `${ev.pct}%` }}
+                className={`absolute top-1/2 -translate-y-1/2 translate-x-1/2 w-[18px] h-[18px] rounded-full flex items-center justify-center shadow-sm z-20 transition active:scale-110 ${
+                  ev.type === 'exam'
+                    ? 'bg-rose-600 text-white'
+                    : ev.completed
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-amber-500 text-white'
+                }`}
+                aria-label={ev.title}
+              >
+                {ev.type === 'exam' ? (
+                  <FileText className="w-2.5 h-2.5" />
+                ) : (
+                  <Check className="w-2.5 h-2.5" />
+                )}
+              </button>
+            ))}
+          </div>
+
+          {/* رسالة منبثقة صغيرة جداً عند النقر على دائرة اختبار أو تكليف */}
+          {selectedEvent && (
+            <div className="absolute left-3 right-3 bottom-5 z-30 rounded-xl bg-slate-900 text-white px-2.5 py-1.5 shadow-lg flex items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-1.5 truncate">
+                <span className="font-bold truncate">{selectedEvent.title}</span>
+                {selectedEvent.subjectName && (
+                  <span className="text-slate-300">• {selectedEvent.subjectName}</span>
+                )}
+                <span className="text-slate-400">({selectedEvent.startDate})</span>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                {selectedEvent.type === 'assignment' && (
+                  <button
+                    onClick={() => toggleEventCompleted(selectedEvent.id)}
+                    className="px-2 py-0.5 rounded bg-emerald-600 text-[10px] font-medium"
+                  >
+                    {selectedEvent.completed ? 'مسلّم' : 'تسليم'}
+                  </button>
+                )}
+                <button
+                  onClick={() => deleteEvent(selectedEvent.id)}
+                  className="p-1 text-rose-400"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  onClick={() => setSelectedEventId(null)}
+                  className="p-1 text-slate-400"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 4. سطر التاريخ الحالي الكامل أسفل المخطط: هجري يمين | اسم اليوم وسط | ميلادي يسار */}
+        <div className="mt-1.5 pt-1.5 border-t border-slate-100 dark:border-slate-800 grid grid-cols-3 items-center text-[11px]">
+          <div className="text-right font-medium text-emerald-700 dark:text-emerald-400 truncate">
+            {formatHijriFull(now)}
+          </div>
+          <div className="text-center font-bold text-xs text-slate-900 dark:text-white">
+            {DAY_NAMES_BY_JS_INDEX[now.getDay()]}
+          </div>
+          <div className="text-left font-medium text-slate-600 dark:text-slate-300 truncate">
+            {formatGregorianFull(now)}
+          </div>
+        </div>
+      </div>
+
+      {/* 5. عجلة المحاضرات اليومية */}
+      <div
+        onTouchStart={(e) => (touchStartX.current = e.touches[0].clientX)}
+        onTouchEnd={(e) => {
+          if (touchStartX.current === null) return;
+          const diff = e.changedTouches[0].clientX - touchStartX.current;
+          if (Math.abs(diff) > 35) {
+            stepDayWheel(diff > 0 ? -1 : 1);
+          }
+          touchStartX.current = null;
+        }}
+        className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-2.5"
+      >
+        {/* رأس العجلة: اسم اليوم في المنتصف مع أسهم التدوير */}
+        <div className="flex items-center justify-between mb-2">
+          <button
+            onClick={() => stepDayWheel(-1)}
+            className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 active:scale-90"
+          >
+            <ChevronRight className="w-4 h-4" />
+          </button>
+
+          <div className="flex items-center gap-1.5">
+            <span className="text-xs font-bold text-slate-900 dark:text-white">
+              {selectedDayName}
+            </span>
+            {selectedDayIdx === now.getDay() && (
+              <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
+            )}
+          </div>
+
+          <button
+            onClick={() => stepDayWheel(1)}
+            className="w-7 h-7 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 active:scale-90"
+          >
+            <ChevronLeft className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* مربعات المحاضرات بجانب اليوم */}
+        {dayLectures.length > 0 ? (
+          <div className="flex gap-2 overflow-x-auto pb-1">
+            {dayLectures.map((lec) => (
+              <div
+                key={lec.id}
+                className="min-w-[145px] flex-1 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700 p-2.5 flex flex-col justify-between gap-1.5"
+              >
+                <div className="font-bold text-xs text-slate-900 dark:text-white truncate">
+                  {lec.subjectName}
+                </div>
+
+                <div className="flex items-center gap-1 text-[11px] text-blue-600 dark:text-blue-400 font-medium">
+                  <Clock className="w-3 h-3 shrink-0" />
+                  <span dir="ltr">
+                    {lec.startTime} - {lec.endTime}
+                  </span>
+                </div>
+
+                <div className="flex flex-col gap-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                  {lec.room && (
+                    <div className="flex items-center gap-1 truncate">
+                      <MapPin className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{lec.room}</span>
+                    </div>
+                  )}
+                  {lec.instructor && (
+                    <div className="flex items-center gap-1 truncate">
+                      <User className="w-3 h-3 shrink-0" />
+                      <span className="truncate">{lec.instructor}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="h-14 rounded-xl bg-slate-50 dark:bg-slate-800/40 flex items-center justify-center text-[11px] text-slate-400">
+            {activePlan.weeklyOffDays.includes(selectedDayIdx) ? 'إجازة' : 'لا محاضرات'}
+          </div>
+        )}
+      </div>
+
+      {/* نافذة أرشيف الخطط السابقة والمستقبلية */}
+      {archiveOpen && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-end justify-center">
+          <div className="w-full max-w-md rounded-t-3xl bg-white dark:bg-slate-900 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold">أرشيف الخطط</span>
+              <button
+                onClick={() => setArchiveOpen(false)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2 max-h-64 overflow-y-auto">
+              {plans.map((p) => {
+                const isFuture = p.startDate > todayISO;
+                const isActive = p.id === activePlan.id;
+                return (
+                  <button
+                    key={p.id}
+                    onClick={() => {
+                      setActivePlanId(p.id);
+                      setArchiveOpen(false);
+                    }}
+                    className={`w-full p-2.5 rounded-xl border text-right flex items-center justify-between ${
+                      isActive
+                        ? 'border-blue-600 bg-blue-50/50 dark:bg-blue-950/30'
+                        : 'border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div>
+                      <div className="text-xs font-bold flex items-center gap-1.5">
+                        <span>{p.title}</span>
+                        {isFuture && (
+                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700">
+                            معلّقة
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5" dir="ltr">
+                        {p.startDate} → {p.endDate}
+                      </div>
+                    </div>
+                    {isActive && <Check className="w-4 h-4 text-blue-600" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* نافذة الإضافة الموحدة (+) */}
+      {addSheetOpen && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-end justify-center">
+          <div className="w-full max-w-md rounded-t-3xl bg-white dark:bg-slate-900 p-4 space-y-3 max-h-[85vh] overflow-y-auto">
+            <div className="flex items-center justify-between">
+              <span className="text-sm font-bold">
+                {addMode === 'menu'
+                  ? 'إضافة'
+                  : addMode === 'plan'
+                  ? 'خطة جديدة'
+                  : 'حدث / اختبار / مناسبة'}
+              </span>
+              <button
+                onClick={() => setAddSheetOpen(false)}
+                className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {addMode === 'menu' && (
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <button
+                  onClick={() => setAddMode('plan')}
+                  className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col items-center gap-2 active:scale-95 transition"
+                >
+                  <Calendar className="w-6 h-6 text-blue-600" />
+                  <span className="text-xs font-bold">خطة دراسية</span>
+                </button>
+
+                <button
+                  onClick={() => setAddMode('event')}
+                  className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 flex flex-col items-center gap-2 active:scale-95 transition"
+                >
+                  <FileText className="w-6 h-6 text-rose-600" />
+                  <span className="text-xs font-bold">اختبار / حدث</span>
+                </button>
+
+                {props?.onOpenAiImport && (
+                  <button
+                    onClick={() => {
+                      setAddSheetOpen(false);
+                      props.onOpenAiImport();
+                    }}
+                    className="col-span-2 p-3 rounded-2xl bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 flex items-center justify-center gap-2 text-xs font-bold"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>استيراد خطة بالذكاء الاصطناعي</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {addMode === 'plan' && (
+              <div className="space-y-2.5 text-xs">
+                <input
+                  type="text"
+                  value={planTitle}
+                  onChange={(e) => setPlanTitle(e.target.value)}
+                  placeholder="اسم الخطة (مثلاً: المستوى الثاني)"
+                  className="w-full h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+                />
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10px] text-slate-500 block mb-0.5">البداية</label>
+                    <input
+                      type="date"
+                      value={planStart}
+                      onChange={(e) => setPlanStart(e.target.value)}
+                      className="w-full h-9 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-500 block mb-0.5">النهاية</label>
+                    <input
+                      type="date"
+                      value={planEnd}
+                      onChange={(e) => setPlanEnd(e.target.value)}
+                      className="w-full h-9 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* تحديد أيام الإجازة الأسبوعية الاختيارية */}
+                <div>
+                  <label className="text-[10px] text-slate-500 block mb-1">الإجازة الأسبوعية</label>
+                  <div className="flex flex-wrap gap-1">
+                    {DAYS_AR.map((d) => {
+                      const active = planOffDays.includes(d.index);
+                      return (
+                        <button
+                          key={d.index}
+                          type="button"
+                          onClick={() =>
+                            setPlanOffDays((prev) =>
+                              prev.includes(d.index)
+                                ? prev.filter((x) => x !== d.index)
+                                : [...prev, d.index]
+                            )
+                          }
+                          className={`px-2 py-1 rounded-lg text-[11px] font-medium transition ${
+                            active
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          {d.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* اختيار خلفية بسيطة للخطة */}
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] text-slate-500">الخلفية:</span>
+                  {(
+                    [
+                      { id: 'default', color: 'bg-slate-200' },
+                      { id: 'emerald', color: 'bg-emerald-400' },
+                      { id: 'indigo', color: 'bg-indigo-400' },
+                      { id: 'amber', color: 'bg-amber-400' },
+                    ] as const
+                  ).map((th) => (
+                    <button
+                      key={th.id}
+                      type="button"
+                      onClick={() => setPlanTheme(th.id)}
+                      className={`w-5 h-5 rounded-full ${th.color} ${
+                        planTheme === th.id ? 'ring-2 ring-blue-600 ring-offset-1' : ''
+                      }`}
+                    />
+                  ))}
+                </div>
+
+                {/* إضافة مواد ومحاضرات الخطة */}
+                <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/60 space-y-2">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={lecSubject}
+                      onChange={(e) => setLecSubject(e.target.value)}
+                      placeholder="اسم المادة"
+                      className="h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 outline-none"
+                    />
+                    <select
+                      value={lecDay}
+                      onChange={(e) => setLecDay(e.target.value)}
+                      className="h-8 px-2 rounded-lg bg-white dark:bg-slate-800 outline-none"
+                    >
+                      {DAYS_AR.map((d) => (
+                        <option key={d.index} value={d.label}>
+                          {d.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="time"
+                      value={lecStart}
+                      onChange={(e) => setLecStart(e.target.value)}
+                      className="h-8 px-2 rounded-lg bg-white dark:bg-slate-800 outline-none"
+                    />
+                    <input
+                      type="time"
+                      value={lecEnd}
+                      onChange={(e) => setLecEnd(e.target.value)}
+                      className="h-8 px-2 rounded-lg bg-white dark:bg-slate-800 outline-none"
+                    />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={lecRoom}
+                      onChange={(e) => setLecRoom(e.target.value)}
+                      placeholder="القاعة (اختياري)"
+                      className="h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 outline-none"
+                    />
+                    <input
+                      type="text"
+                      value={lecInstructor}
+                      onChange={(e) => setLecInstructor(e.target.value)}
+                      placeholder="الدكتور / المعيد"
+                      className="h-8 px-2.5 rounded-lg bg-white dark:bg-slate-800 outline-none"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={handleAddLectureToDraft}
+                    className="w-full h-7 rounded-lg bg-slate-200 dark:bg-slate-700 font-bold text-[11px]"
+                  >
+                    + إدراج المادة ({planLectures.length})
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleSavePlan}
+                  className="w-full h-9 rounded-xl bg-blue-600 text-white font-bold"
+                >
+                  حفظ الخطة
+                </button>
+              </div>
+            )}
+
+            {addMode === 'event' && (
+              <div className="space-y-2.5 text-xs">
+                <div className="grid grid-cols-4 gap-1">
+                  {(
+                    [
+                      { id: 'exam', label: 'اختبار' },
+                      { id: 'assignment', label: 'تكليف' },
+                      { id: 'occasion', label: 'مناسبة' },
+                      { id: 'activity', label: 'نشاط' },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setEvType(t.id)}
+                      className={`py-1.5 rounded-lg font-medium ${
+                        evType === t.id
+                          ? 'bg-blue-600 text-white'
+                          : 'bg-slate-100 dark:bg-slate-800'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  type="text"
+                  value={evTitle}
+                  onChange={(e) => setEvTitle(e.target.value)}
+                  placeholder="العنوان (مثلاً: اختبار نصفي / رمضان)"
+                  className="w-full h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+                />
+
+                <input
+                  type="text"
+                  value={evSubject}
+                  onChange={(e) => setEvSubject(e.target.value)}
+                  placeholder="المادة (اختياري)"
+                  className="w-full h-9 px-3 rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+                />
+
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10px] text-slate-500 block mb-0.5">التاريخ / البداية</label>
+                    <input
+                      type="date"
+                      value={evStartDate}
+                      onChange={(e) => setEvStartDate(e.target.value)}
+                      className="w-full h-9 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-500 block mb-0.5">النهاية (للفترة)</label>
+                    <input
+                      type="date"
+                      value={evEndDate}
+                      onChange={(e) => setEvEndDate(e.target.value)}
+                      className="w-full h-9 px-2 rounded-xl bg-slate-100 dark:bg-slate-800 outline-none"
+                    />
+                  </div>
+                </div>
+
+                {/* تحديد شكل الخلفية المعبرة للفترة */}
+                <div>
+                  <label className="text-[10px] text-slate-500 block mb-1">خلفية الفترة</label>
+                  <div className="grid grid-cols-4 gap-1">
+                    {(
+                      [
+                        { id: 'none', label: 'بدون' },
+                        { id: 'ramadan', label: 'فوانيس وهلال' },
+                        { id: 'exams', label: 'اختبارات' },
+                        { id: 'holiday', label: 'إجازة' },
+                      ] as const
+                    ).map((bg) => (
+                      <button
+                        key={bg.id}
+                        type="button"
+                        onClick={() => setEvBgStyle(bg.id)}
+                        className={`py-1.5 rounded-lg text-[10px] font-medium ${
+                          evBgStyle === bg.id
+                            ? 'bg-amber-500 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800'
+                        }`}
+                      >
+                        {bg.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleSaveEvent}
+                  className="w-full h-9 rounded-xl bg-blue-600 text-white font-bold"
+                >
+                  إضافة للمخطط
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
+export default TasksTab;
